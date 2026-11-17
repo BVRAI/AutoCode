@@ -1,4 +1,4 @@
-import type { CompletionRequest, CompletionResponse, LlmProvider, StreamEvent } from '../types.js';
+import { applyRewrittenModelHeader, type CompletionRequest, type CompletionResponse, type LlmProvider, type StreamEvent } from '../types.js';
 import { isProxyAuth, type AuthMode } from '../../auth/AuthResolver.js';
 import { buildBody, parseResponse, streamOpenAiCompat, type OpenAiChatResponse } from './openaiCompat.js';
 import { buildResponsesBody, parseResponsesOutput, streamResponses, type ResponsesResult } from './openaiResponses.js';
@@ -8,9 +8,11 @@ const DEFAULT_BASE = 'https://api.openai.com/v1';
 // OpenAI speaks the Responses API (reasoning effort + encrypted reasoning
 // items replayed for continuity, stateless with store:false). The Chat
 // Completions path stays behind AUTOCODE_OPENAI_CHAT_COMPLETIONS=1 as an
-// escape hatch for gateways that lack /responses.
-function useChatCompletions(): boolean {
-  return process.env.AUTOCODE_OPENAI_CHAT_COMPLETIONS === '1';
+// escape hatch for gateways that lack /responses (including local Ollama/vLLM).
+function useChatCompletions(auth: AuthMode): boolean {
+  if (process.env.AUTOCODE_OPENAI_CHAT_COMPLETIONS === '1') return true;
+  if (auth.kind === 'byok' && auth.baseOverride) return true;
+  return false;
 }
 
 export class OpenAIProvider implements LlmProvider {
@@ -22,7 +24,9 @@ export class OpenAIProvider implements LlmProvider {
     if (this.auth.kind === 'missing') {
       throw new Error('openai credentials missing — set OPENAI_API_KEY or AUTOMAX_PROXY_TOKEN');
     }
-    const base = isProxyAuth(this.auth) ? this.auth.baseOverride : DEFAULT_BASE;
+    const base = isProxyAuth(this.auth)
+      ? this.auth.baseOverride
+      : (this.auth.kind === 'byok' && this.auth.baseOverride ? this.auth.baseOverride : DEFAULT_BASE);
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (this.auth.kind === 'byok') headers['authorization'] = `Bearer ${this.auth.apiKey}`;
     else if (isProxyAuth(this.auth)) headers['authorization'] = `Bearer ${this.auth.token}`;
@@ -30,7 +34,7 @@ export class OpenAIProvider implements LlmProvider {
   }
 
   async complete(req: CompletionRequest): Promise<CompletionResponse> {
-    if (useChatCompletions()) return this.completeChat(req);
+    if (useChatCompletions(this.auth)) return this.completeChat(req);
     const { url, headers } = this.endpoint('/responses');
     const res = await fetch(url, {
       method: 'POST',
@@ -43,11 +47,11 @@ export class OpenAIProvider implements LlmProvider {
       throw new Error(`openai ${res.status}: ${text.slice(0, 500)}`);
     }
     const json = (await res.json()) as ResponsesResult;
-    return parseResponsesOutput(json);
+    return applyRewrittenModelHeader(parseResponsesOutput(json), res);
   }
 
   async *completeStream(req: CompletionRequest): AsyncIterable<StreamEvent> {
-    if (useChatCompletions()) {
+    if (useChatCompletions(this.auth)) {
       yield* this.completeStreamChat(req);
       return;
     }
@@ -80,7 +84,7 @@ export class OpenAIProvider implements LlmProvider {
       throw new Error(`openai ${res.status}: ${text.slice(0, 500)}`);
     }
     const json = (await res.json()) as OpenAiChatResponse;
-    return parseResponse(json);
+    return applyRewrittenModelHeader(parseResponse(json), res);
   }
 
   private async *completeStreamChat(req: CompletionRequest): AsyncIterable<StreamEvent> {

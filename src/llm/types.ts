@@ -135,6 +135,30 @@ export interface CompletionResponse {
   accountingModel?: string;
   /** Normalized billing usage where legacy agent counters use another convention. */
   accountingUsage?: CompletionResponse['usage'];
+  /** Present when the Automax proxy rewrote the requested model via `x-automax-model-rewritten`. */
+  rewrittenModel?: string;
+}
+
+export function extractRewrittenModelHeader(
+  res: Response | { headers?: { get?: (name: string) => string | null } } | null | undefined,
+): string | undefined {
+  const raw = res?.headers?.get?.('x-automax-model-rewritten')?.trim();
+  return raw || undefined;
+}
+
+export function applyRewrittenModelHeader(
+  response: CompletionResponse,
+  res: Response | { headers?: { get?: (name: string) => string | null } } | null | undefined,
+): CompletionResponse {
+  const rewritten = extractRewrittenModelHeader(res);
+  if (!rewritten) return response;
+  const headerAccounting = res?.headers?.get?.('x-automax-accounting-model')?.trim();
+  return {
+    ...response,
+    model: rewritten,
+    rewrittenModel: rewritten,
+    accountingModel: headerAccounting || rewritten,
+  };
 }
 
 export interface LlmProvider {

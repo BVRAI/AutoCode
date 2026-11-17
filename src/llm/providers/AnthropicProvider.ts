@@ -1,10 +1,11 @@
-import type {
-  CompletionRequest,
-  CompletionResponse,
-  ContentBlock,
-  LlmProvider,
-  Message,
-  StreamEvent,
+import {
+  applyRewrittenModelHeader,
+  type CompletionRequest,
+  type CompletionResponse,
+  type ContentBlock,
+  type LlmProvider,
+  type Message,
+  type StreamEvent,
 } from '../types.js';
 import type { EffortLevel } from '../types.js';
 import { isProxyAuth, type AuthMode } from '../../auth/AuthResolver.js';
@@ -117,7 +118,7 @@ export class AnthropicProvider implements LlmProvider {
       throw new Error(`anthropic ${res.status}: ${text.slice(0, 500)}`);
     }
     const json = (await res.json()) as AnthropicResponse;
-    return fromAnthropicResponse(json);
+    return applyRewrittenModelHeader(fromAnthropicResponse(json), res);
   }
 
   async *completeStream(req: CompletionRequest): AsyncIterable<StreamEvent> {
@@ -295,9 +296,18 @@ export class AnthropicProvider implements LlmProvider {
 
     yield {
       type: 'message_stop',
-      response: { model: req.model, stopReason, content, usage,
-        usageAvailable: inputUsageReceived && outputUsageReceived,
-        accountingComplete: terminalReceived, accountingModel: resolvedModel },
+      response: applyRewrittenModelHeader(
+        {
+          model: req.model,
+          stopReason,
+          content,
+          usage,
+          usageAvailable: inputUsageReceived && outputUsageReceived,
+          accountingComplete: terminalReceived,
+          accountingModel: resolvedModel,
+        },
+        res,
+      ),
     };
   }
 }

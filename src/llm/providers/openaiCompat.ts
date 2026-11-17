@@ -2,14 +2,15 @@
 // OpenAI chat-completions wire shape. Used by xAI, OpenAI, and OpenRouter — they all
 // share this format; only base URL and auth header differ.
 
-import type {
-  CompletionRequest,
-  CompletionResponse,
-  ContentBlock,
-  Message,
-  StreamEvent,
-  ThinkingBlock,
-  ToolUseBlock,
+import {
+  applyRewrittenModelHeader,
+  type CompletionRequest,
+  type CompletionResponse,
+  type ContentBlock,
+  type Message,
+  type StreamEvent,
+  type ThinkingBlock,
+  type ToolUseBlock,
 } from '../types.js';
 import { parseSseStream } from '../sse.js';
 
@@ -448,7 +449,17 @@ export async function* streamOpenAiCompat(
 
   yield {
     type: 'message_stop',
-    response: { model, stopReason, content: finalContent, usage,
-      usageAvailable, accountingComplete: terminalReceived, accountingModel: resolvedModel },
+    response: applyRewrittenModelHeader(
+      {
+        model,
+        stopReason,
+        content: finalContent,
+        usage,
+        usageAvailable,
+        accountingComplete: terminalReceived,
+        accountingModel: resolvedModel,
+      },
+      res,
+    ),
   };
 }

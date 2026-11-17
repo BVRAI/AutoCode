@@ -12,6 +12,7 @@
 import { mkdirSync, readFileSync, writeFileSync, statSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { dataDir } from '../util/paths.js';
+import { HOUSE_PROVIDER, houseRoute, isHouseModelId } from './houseModels.js';
 
 export const CATALOG_SCHEMA_VERSION = 1 as const;
 
@@ -39,6 +40,21 @@ export interface CatalogEntry {
   max_cache_breakpoints: number;
   cache_read_multiplier: number;
   cache_write_multiplier: number;
+  /** The proxy's readable name, when it has one ("HBV1"). Additive. */
+  display_name?: string;
+  /** Sold as uncensored or abliterated (the proxy's additive flag). Such a model never gets the
+   *  web search tool (models.ts isUncensoredModel). */
+  uncensored?: boolean;
+}
+
+/**
+ * The proxy's opt-in labs, asked for as ONE comma list (the proxy reads only the first `include`):
+ * Mistral, Cohere, Abliteration, and inside Automax the route behind the house models, which also
+ * lists that vendor's own models (houseModels.ts).
+ */
+export function catalogIncludeList(): string {
+  const route = houseRoute();
+  return ['mistral', ...(route ? [route] : []), 'cohere', 'abliteration'].join(',');
 }
 
 export interface ProviderCatalog {
@@ -46,11 +62,21 @@ export interface ProviderCatalog {
   models: CatalogEntry[];
 }
 
+export interface CatalogModelRef {
+  provider: string;
+  id: string;
+}
+
 export interface FullCatalog {
   schema_version: typeof CATALOG_SCHEMA_VERSION;
   fetched_at: string;
   run_id: string;
   providers: Record<string, ProviderCatalog>;
+  tier?: 'free' | 'automax' | string;
+  model_picker_locked?: boolean;
+  default_coding_model?: CatalogModelRef;
+  default_chat_model?: CatalogModelRef;
+  default_fast_model?: CatalogModelRef;
 }
 
 const DEFAULT_TIMEOUT_MS = 4000;
@@ -67,7 +93,7 @@ export interface FetchOptions {
 // touch disk.
 export async function fetchProxyCatalog(opts: FetchOptions): Promise<FullCatalog | null> {
   const base = opts.baseUrl.replace(/\/$/, '');
-  const url = `${base}/v1/catalog`;
+  const url = `${base}/v1/catalog?include=${encodeURIComponent(catalogIncludeList())}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   try {
@@ -84,6 +110,14 @@ export async function fetchProxyCatalog(opts: FetchOptions): Promise<FullCatalog
   } finally {
     clearTimeout(timer);
   }
+}
+
+function parseCatalogModelRef(raw: unknown): CatalogModelRef | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.provider !== 'string' || !r.provider.trim()) return undefined;
+  if (typeof r.id !== 'string' || !r.id.trim()) return undefined;
+  return { provider: r.provider.trim(), id: r.id.trim() };
 }
 
 // Defensive shape check — accepts any object that looks like a v1 FullCatalog.
@@ -116,12 +150,50 @@ export function validateCatalog(body: unknown): FullCatalog | null {
       models,
     };
   }
+  splitHouseBlock(cleanProviders);
+  const tier = typeof obj.tier === 'string' && obj.tier.trim() ? obj.tier.trim() : undefined;
+  const modelPickerLocked =
+    typeof obj.model_picker_locked === 'boolean' ? obj.model_picker_locked : undefined;
+  const defaultCodingModel = houseRef(parseCatalogModelRef(obj.default_coding_model));
+  const defaultChatModel = houseRef(parseCatalogModelRef(obj.default_chat_model));
+  const defaultFastModel = houseRef(parseCatalogModelRef(obj.default_fast_model));
+
   return {
     schema_version: CATALOG_SCHEMA_VERSION,
     fetched_at: obj.fetched_at,
     run_id: typeof obj.run_id === 'string' ? obj.run_id : '',
     providers: cleanProviders,
+    ...(tier !== undefined ? { tier } : {}),
+    ...(modelPickerLocked !== undefined ? { model_picker_locked: modelPickerLocked } : {}),
+    ...(defaultCodingModel ? { default_coding_model: defaultCodingModel } : {}),
+    ...(defaultChatModel ? { default_chat_model: defaultChatModel } : {}),
+    ...(defaultFastModel ? { default_fast_model: defaultFastModel } : {}),
   };
+}
+
+/**
+ * The house route's block holds HBV1 and HBV1-FAST beside the vendor's own models. The two house
+ * models become the `automax` lab; the rest stay in the route's own lab. Outside Automax (no route
+ * named) nothing changes. Mutates `providers`.
+ */
+export function splitHouseBlock(providers: Record<string, ProviderCatalog>): void {
+  const route = houseRoute();
+  const block = route ? providers[route] : undefined;
+  if (!route || !block) return;
+  const house = block.models
+    .filter((m) => isHouseModelId(m.id))
+    .map((m) => ({ ...m, id: m.id.trim().toLowerCase() }));
+  const own = block.models.filter((m) => !isHouseModelId(m.id));
+  if (house.length > 0) providers[HOUSE_PROVIDER] = { last_verified_at: block.last_verified_at, models: house };
+  if (own.length > 0) providers[route] = { ...block, models: own };
+  else delete providers[route];
+}
+
+/** A default pointing at a house model on the house route points at the `automax` lab. */
+function houseRef(ref: CatalogModelRef | undefined): CatalogModelRef | undefined {
+  const route = houseRoute();
+  if (!ref || !route || ref.provider.toLowerCase() !== route || !isHouseModelId(ref.id)) return ref;
+  return { provider: HOUSE_PROVIDER, id: ref.id.trim().toLowerCase() };
 }
 
 function cachePath(): string {
@@ -187,8 +259,20 @@ export async function loadCatalogForStartup(opts: FetchOptions): Promise<LoadRes
   return { catalog: null, source: 'none', refreshInBackground: false };
 }
 
-// Background refresh: fetch and write cache, no return value. Fire-and-forget.
-export async function refreshCatalogInBackground(opts: FetchOptions): Promise<void> {
+// Background refresh: fetch and write cache; optionally notify caller when a
+// fresh catalog lands so in-memory overlays and free-tier state stay current.
+export async function refreshCatalogInBackground(
+  opts: FetchOptions,
+  onRefreshed?: (catalog: FullCatalog) => void,
+): Promise<FullCatalog | null> {
   const fresh = await fetchProxyCatalog(opts);
-  if (fresh) writeCachedCatalog(fresh);
+  if (fresh) {
+    writeCachedCatalog(fresh);
+    try {
+      onRefreshed?.(fresh);
+    } catch {
+      /* callback errors must not surface from background refresh */
+    }
+  }
+  return fresh;
 }

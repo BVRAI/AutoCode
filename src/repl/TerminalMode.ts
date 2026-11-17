@@ -34,17 +34,23 @@ import { PLAN_CHOICES, implementPlanMessage, looksLikePlan, savePlan } from '../
 import { type EventEmitter, NullEventEmitter } from './EventEmitter.js';
 import { COMMAND_DEFS } from './commands.js';
 import {
+  DEFAULT_FREE_CODING_MODEL,
   EFFORT_SETTINGS,
+  FREE_TIER_PICKER_LABEL,
   describeThinking,
+  getDefaultCodingModel,
   getKnownModels,
+  isAllowedFreeCodingModel,
+  isCloudModelPickerLocked,
   modelBadges,
   modelCatalogDetail,
   modelCatalogSource,
   parseEffortSetting,
+  resolveCodingModelForSession,
   thinkingFor,
 } from '../llm/models.js';
 import { discoverModels, discoveryState } from '../llm/ProviderDiscovery.js';
-import { byokKeyFor } from '../auth/AuthResolver.js';
+import { byokKeyFor, isLocalProvider, resolveLocalBaseUrl } from '../auth/AuthResolver.js';
 import { cwdStatus, resolveCwdTarget } from './cwd.js';
 import { resolveThemeName } from './ink/theme.js';
 import { onHostTheme } from '../util/ttyEmulation.js';
@@ -254,7 +260,15 @@ export class TerminalMode {
       onSaveKey: async (provider, apiKey) => {
         const { saveByokKey } = await import('../auth/keyStatus.js');
         await saveByokKey(provider, apiKey);
-        this.renderer.dim(`saved ${provider} key (restart autocode to use it)`);
+        try {
+          const cs = new ConfigStore();
+          const cfg = cs.load();
+          cfg.preferByok = true;
+          cs.save(cfg);
+        } catch {
+          /* non-fatal */
+        }
+        this.renderer.dim(`saved ${provider} key (BYOK unlocked)`);
       },
       onRemoveKey: async (provider) => {
         const { removeByokKey } = await import('../auth/keyStatus.js');
@@ -419,7 +433,11 @@ export class TerminalMode {
       await this.dispatch(parsed, extras);
       if (parsed.kind === 'agent' && this.ctx.mode === 'planning') await this.offerPlanApproval(parsed.text);
     } catch (e) {
-      this.renderer.error(e instanceof Error ? e.message : String(e));
+      if (!(e && typeof e === 'object' && (e as { quotaHandled?: boolean }).quotaHandled)) {
+        this.renderer.error(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      this.bridgeStore?.setModel(this.ctx.model.provider, this.ctx.model.model);
     }
     trace('terminal: turn finished');
     this.busy = false;
@@ -1096,6 +1114,38 @@ export class TerminalMode {
       this.printModelList();
       return;
     }
+
+    // Local Ollama/vLLM configuration: `/model local <model> [base-url]` —
+    // always unlocked even when Free-tier cloud model picker is locked.
+    if (isLocalProvider(args[0]!.toLowerCase())) {
+      const localModel = args[1]?.trim();
+      const baseUrl = args[2]?.trim();
+      if (!localModel) {
+        const currentBase = resolveLocalBaseUrl(args[0]);
+        this.renderer.info(`Local endpoint: ${currentBase}`);
+        this.renderer.dim('usage: /model local <model> [base-url]  (or /auth local <base-url> [model])');
+        return;
+      }
+      try {
+        const cs = new ConfigStore();
+        const cfg = cs.load();
+        cfg.localEndpoint = {
+          ...(cfg.localEndpoint ?? {}),
+          model: localModel,
+          ...(baseUrl ? { baseUrl } : {}),
+        };
+        cs.save(cfg);
+      } catch {
+        /* non-fatal */
+      }
+      this.ctx.model = { provider: 'local', model: localModel };
+      this.bridgeStore?.setModel('local', localModel);
+      this.renderer.info(
+        `model → local / ${localModel} (${resolveLocalBaseUrl('local')})`,
+      );
+      return;
+    }
+
     // `/model default` saves the current model as the launch default;
     // `/model default <provider> <model>` saves that one (and switches to it).
     if (args[0]!.toLowerCase() === 'default') {
@@ -1108,20 +1158,52 @@ export class TerminalMode {
         this.renderer.error('usage: /model default [<provider> <model>]');
         return;
       }
-      this.ctx.model = { provider: args[1]!, model: args.slice(2).join(' ') };
+      const reqProvider = args[1]!;
+      const reqModel = args.slice(2).join(' ');
+      if (
+        !isLocalProvider(reqProvider) &&
+        isCloudModelPickerLocked(reqProvider) &&
+        !isAllowedFreeCodingModel(reqProvider, reqModel)
+      ) {
+        const resolved = resolveCodingModelForSession(reqProvider, reqModel);
+        this.ctx.model = resolved;
+        this.bridgeStore?.setModel(resolved.provider, resolved.model);
+        this.renderer.warn(
+          `Cloud model picker is locked to "${FREE_TIER_PICKER_LABEL}" (${resolved.provider} / ${resolved.model}). ` +
+            'Use /keys (or /auth <provider> <key>) for BYOK, or /model local <model> for local Ollama/vLLM.',
+        );
+        return;
+      }
+      this.ctx.model = { provider: reqProvider, model: reqModel };
       this.bridgeStore?.setModel(this.ctx.model.provider, this.ctx.model.model);
       this.rememberModel(this.ctx.model.provider, this.ctx.model.model);
       this.renderer.info(`model → ${this.ctx.model.provider} / ${this.ctx.model.model} · saved as the launch default`);
       return;
     }
     if (args.length < 2) {
-      this.renderer.error('usage: /model <provider> <model> · /model default [<provider> <model>] · /model refresh');
+      this.renderer.error('usage: /model <provider> <model> · /model local <model> [base-url] · /model default [<provider> <model>] · /model refresh');
+      return;
+    }
+    const nextProvider = args[0]!;
+    const nextModel = args.slice(1).join(' ');
+    if (
+      !isLocalProvider(nextProvider) &&
+      isCloudModelPickerLocked(nextProvider) &&
+      !isAllowedFreeCodingModel(nextProvider, nextModel)
+    ) {
+      const resolved = resolveCodingModelForSession(nextProvider, nextModel);
+      this.ctx.model = resolved;
+      this.bridgeStore?.setModel(resolved.provider, resolved.model);
+      this.renderer.warn(
+        `Cloud model picker is locked to "${FREE_TIER_PICKER_LABEL}" (${resolved.provider} / ${resolved.model}). ` +
+          'Use /keys (or /auth <provider> <key>) for BYOK, or /model local <model> for local Ollama/vLLM.',
+      );
       return;
     }
     // A plain switch is for this session; the launch default only moves when
     // asked (tab in the picker, /model default), so trying a model never
     // silently changes what the next session opens on.
-    this.ctx.model = { provider: args[0]!, model: args.slice(1).join(' ') };
+    this.ctx.model = { provider: nextProvider, model: nextModel };
     this.bridgeStore?.setModel(this.ctx.model.provider, this.ctx.model.model);
     this.renderer.info(`model → ${this.ctx.model.provider} / ${this.ctx.model.model} (this session · /model default to keep it)`);
   }
@@ -1172,6 +1254,14 @@ export class TerminalMode {
   // (getKnownModels), same grouping, same current-model highlight rule —
   // just rendered through the renderer instead of as a React tree.
   private printModelList(): void {
+    if (isCloudModelPickerLocked(this.ctx.model.provider)) {
+      const def = getDefaultCodingModel() ?? DEFAULT_FREE_CODING_MODEL;
+      this.renderer.info(`Current: ${this.ctx.model.provider} / ${this.ctx.model.model}`);
+      this.renderer.info(`Cloud model picker: Locked to "${FREE_TIER_PICKER_LABEL}" (${def.provider} / ${def.id})`);
+      this.renderer.info('Allowed Free-tier coding models: google/gemini-3-flash-preview, xai/grok-code-fast-1, openai/gpt-5-mini');
+      this.renderer.dim('BYOK API key configuration (/keys or /auth <provider> <key>) and local models (/model local <model>) are unlocked.');
+      return;
+    }
     const models = getKnownModels();
     const currentProvider = this.ctx.model.provider;
     const currentModel = this.ctx.model.model;
@@ -1212,7 +1302,7 @@ export class TerminalMode {
       this.renderer.info(`    ${marker} ${label}  ${price}  ${badgeText}${notes}${currentTag}`);
     }
     this.renderer.info('');
-    this.renderer.dim('Switch with:  /model <provider> <model>');
+    this.renderer.dim('Switch with:  /model <provider> <model>  or  /model local <model>');
   }
 
   private handleClear(): void {

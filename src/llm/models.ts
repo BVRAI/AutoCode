@@ -14,8 +14,21 @@
 // in EXTRA_METADATA below.
 
 import { RATES } from '../util/pricing.js';
-import type { FullCatalog } from './CatalogClient.js';
+import { isAuthenticatingViaAutomaxCloud, type AuthResolver } from '../auth/AuthResolver.js';
+import type { CatalogModelRef, FullCatalog } from './CatalogClient.js';
 import type { EffortLevel, ThinkingRequest } from './types.js';
+import { HOUSE_PROVIDER } from './houseModels.js';
+
+export const FREE_TIER_PICKER_LABEL = 'Automax Coding AI (Free Tier)';
+export const DEFAULT_FREE_CODING_MODEL: CatalogModelRef = {
+  provider: 'google',
+  id: 'gemini-3-flash-preview',
+};
+export const ALLOWED_FREE_CODING_MODELS: readonly CatalogModelRef[] = [
+  { provider: 'google', id: 'gemini-3-flash-preview' },
+  { provider: 'xai', id: 'grok-code-fast-1' },
+  { provider: 'openai', id: 'gpt-5-mini' },
+];
 
 export interface ModelInfo {
   provider: string;
@@ -45,6 +58,26 @@ export interface ModelInfo {
   priceUnknown?: boolean;
   /** The provider serves this id as an alias of another model. */
   aliasOf?: string;
+  /** Sold as uncensored or abliterated (catalog `uncensored`). Never given web search. */
+  uncensored?: boolean;
+}
+
+/**
+ * The free plan's coding models as the host names them, first one the default:
+ * AUTOMAX_FREE_MODELS="automax/hbv1,automax/hbv1-fast". Automax sets it on its free plan, where a
+ * free account picks HBV1 or HBV1-FAST and nothing else. When set, it replaces the built-in Free
+ * list below (which stays for the Terminal). Empty when the host names none.
+ */
+export function hostFreeModels(): CatalogModelRef[] {
+  const raw = process.env.AUTOMAX_FREE_MODELS?.trim();
+  if (!raw) return [];
+  const out: CatalogModelRef[] = [];
+  for (const part of raw.split(',')) {
+    const slash = part.indexOf('/');
+    if (slash <= 0 || slash === part.length - 1) continue;
+    out.push({ provider: part.slice(0, slash).trim(), id: part.slice(slash + 1).trim() });
+  }
+  return out;
 }
 
 export interface ModelMeta {
@@ -150,6 +183,9 @@ let proxyOverlay: ModelInfo[] | null = null;
 // Where the overlay came from, for the picker's header ("Automax catalog ·
 // cached 5h ago").
 let proxyDetail: string | null = null;
+let proxyTier: string | null = null;
+let proxyModelPickerLocked = false;
+let proxyDefaultCodingModel: CatalogModelRef | null = null;
 // Per-provider lists discovered straight from the providers (BYOK sessions,
 // see llm/ProviderDiscovery.ts). Layered over the bundled fallback when no
 // proxy catalog is active.
@@ -176,8 +212,17 @@ export function setProxyCatalog(catalog: FullCatalog | null, opts: { source?: 'f
   if (catalog === null) {
     proxyOverlay = null;
     proxyDetail = null;
+    proxyTier = null;
+    proxyModelPickerLocked = false;
+    proxyDefaultCodingModel = null;
     return;
   }
+  proxyTier = typeof catalog.tier === 'string' && catalog.tier ? catalog.tier : null;
+  proxyModelPickerLocked = catalog.model_picker_locked === true || proxyTier === 'free';
+  proxyDefaultCodingModel =
+    hostFreeModels()[0] ??
+    catalog.default_coding_model ??
+    (proxyTier === 'free' ? DEFAULT_FREE_CODING_MODEL : null);
   proxyDetail = opts.source === 'cache' ? `Automax catalog · cached ${formatAge(opts.ageMs ?? 0)} ago` : 'Automax catalog';
   const out: ModelInfo[] = [];
   for (const [provider, providerCatalog] of Object.entries(catalog.providers)) {
@@ -199,7 +244,9 @@ export function setProxyCatalog(catalog: FullCatalog | null, opts: { source?: 'f
       out.push({
         provider,
         model: entry.id,
-        label: meta.label,
+        // The house models' names come from the proxy (HBV1, HBV1-FAST); a guess from the id
+        // would read "Hbv1".
+        label: provider === HOUSE_PROVIDER && entry.display_name?.trim() ? entry.display_name.trim() : meta.label,
         notes: entry.status === 'model_not_verified' ? [meta.notes, 'unverified by the proxy'].filter(Boolean).join(' · ') : meta.notes,
         inputPerM,
         outputPerM,
@@ -210,10 +257,94 @@ export function setProxyCatalog(catalog: FullCatalog | null, opts: { source?: 'f
         vision: entry.vision === true,
         maxOutputTokens: typeof entry.max_output_tokens === 'number' && entry.max_output_tokens > 0 ? entry.max_output_tokens : undefined,
         supportsTools: entry.tools !== false,
+        ...(entry.uncensored === true || provider === 'abliteration' ? { uncensored: true } : {}),
       });
     }
   }
   proxyOverlay = out;
+}
+
+export function getCatalogTier(): string | null {
+  return proxyTier;
+}
+
+export function isFreeTierCatalog(): boolean {
+  return proxyTier === 'free';
+}
+
+export function isCatalogModelPickerLocked(): boolean {
+  return proxyModelPickerLocked;
+}
+
+export function getDefaultCodingModel(): CatalogModelRef | null {
+  return proxyDefaultCodingModel;
+}
+
+/**
+ * True for an abliterated or uncensored model: every Abliteration model, and any the catalog
+ * marks. Such a model is never offered the web search tool, and a call to it is refused
+ * (AgentLoop): search results are outside text, and these models are easier to steer with prompt
+ * injection.
+ */
+export function isUncensoredModel(provider: string, model: string): boolean {
+  if (provider === 'abliteration') return true;
+  return findModel(provider, model)?.uncensored === true;
+}
+
+/** The tool an abliterated or uncensored model never gets (Automax, 2026-11-17). */
+export const UNCENSORED_BLOCKED_TOOL = 'web_search';
+
+/** The tools offered to a model: everything, except web search for an uncensored model. */
+export function toolsForModel<T extends { name: string }>(tools: T[], provider: string, model: string): T[] {
+  return isUncensoredModel(provider, model) ? tools.filter((t) => t.name !== UNCENSORED_BLOCKED_TOOL) : tools;
+}
+
+/** True when (provider, model) is an allowed Free-tier coding model on Automax Cloud. */
+export function isAllowedFreeCodingModel(provider: string, model: string): boolean {
+  // The host's own Free list, when it names one, is the whole list, matched exactly ("hbv1" must
+  // not admit "hbv1-fast" by prefix).
+  const host = hostFreeModels();
+  if (host.length > 0) return host.some((m) => m.provider === provider && m.id === model);
+  const def = proxyDefaultCodingModel ?? DEFAULT_FREE_CODING_MODEL;
+  if (provider === def.provider && (model === def.id || model.startsWith(def.id + '-'))) {
+    return true;
+  }
+  for (const allowed of ALLOWED_FREE_CODING_MODELS) {
+    if (provider === allowed.provider && (model === allowed.id || model.startsWith(allowed.id + '-'))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when the user is on the Automax Free tier (or `model_picker_locked` is
+ * set in the catalog) AND authenticating via Automax Cloud rather than a BYOK
+ * API key or local Ollama/vLLM endpoint.
+ */
+export function isCloudModelPickerLocked(provider?: string, resolver?: AuthResolver): boolean {
+  if (!isFreeTierCatalog() && !proxyModelPickerLocked) return false;
+  return isAuthenticatingViaAutomaxCloud(provider, resolver);
+}
+
+/**
+ * Resolves the active coding/tool-calling model for a session turn.
+ * When `tier === "free"` and authenticating via Automax Cloud, defaults any
+ * non-allowed cloud model to `default_coding_model.provider` and `default_coding_model.id`
+ * (or preserves the model if it is one of the allowed Free coding models).
+ */
+export function resolveCodingModelForSession(
+  provider: string,
+  model: string,
+  resolver?: AuthResolver,
+): { provider: string; model: string } {
+  if (isFreeTierCatalog() && isAuthenticatingViaAutomaxCloud(provider, resolver)) {
+    const def = proxyDefaultCodingModel ?? DEFAULT_FREE_CODING_MODEL;
+    if (!isAllowedFreeCodingModel(provider, model)) {
+      return { provider: def.provider, model: def.id };
+    }
+  }
+  return { provider, model };
 }
 
 // True when the proxy overlay is the active source.
@@ -298,6 +429,11 @@ const CHEAP_SUMMARIZER: Record<string, string> = {
 };
 
 export function summarizerModelFor(provider: string, sessionModel: string): string {
+  if (isFreeTierCatalog() && isAuthenticatingViaAutomaxCloud(provider)) {
+    const def = proxyDefaultCodingModel ?? DEFAULT_FREE_CODING_MODEL;
+    if (isAllowedFreeCodingModel(provider, sessionModel)) return sessionModel;
+    if (def.provider === provider) return def.id;
+  }
   return CHEAP_SUMMARIZER[provider] ?? sessionModel;
 }
 
@@ -306,6 +442,13 @@ export function summarizerModelFor(provider: string, sessionModel: string): stri
 // preference when the catalog lists it, else the catalog's first entry for
 // the provider, else the hardcoded name.
 export function defaultModelFor(provider: string): string {
+  if (isFreeTierCatalog() && isAuthenticatingViaAutomaxCloud(provider)) {
+    const def = proxyDefaultCodingModel ?? DEFAULT_FREE_CODING_MODEL;
+    if (def.provider === provider) return def.id;
+    const host = hostFreeModels();
+    const allowed = (host.length > 0 ? host : ALLOWED_FREE_CODING_MODELS).find((m) => m.provider === provider);
+    if (allowed) return allowed.id;
+  }
   const hardcoded = hardcodedDefaultModelFor(provider);
   if (findModel(provider, hardcoded)) return hardcoded;
   for (const m of getKnownModels()) {

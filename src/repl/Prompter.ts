@@ -9,7 +9,9 @@ import { type EventEmitter, NullEventEmitter } from './EventEmitter.js';
 // the legacy pinned-bar TUI was removed when that TUI was retired.
 // `accept_always` = Claude Code's "Yes, and don't ask again for …": the loop
 // remembers the scope (see ApproveDetail.scope) for the rest of the session.
-export type ApproveVerdict = { decision: 'accept' | 'accept_always' | 'decline' | 'revise'; guidance?: string };
+// 'cancel': the question was closed because the turn is being stopped, not answered. The loop
+// then runs nothing more in that turn and never tells the model the user declined.
+export type ApproveVerdict = { decision: 'accept' | 'accept_always' | 'decline' | 'revise' | 'cancel'; guidance?: string };
 
 // What the approval dialog shows: the tool, its arguments, a text preview (the
 // command, or the edit as a unified diff) and the human-readable scope that

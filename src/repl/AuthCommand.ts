@@ -14,6 +14,8 @@
 
 import pc from 'picocolors';
 import { BYOK_PROVIDERS } from '../auth/firstRun.js';
+import { isLocalProvider } from '../auth/AuthResolver.js';
+import { ConfigStore } from '../auth/ConfigStore.js';
 import { saveByokKey } from '../auth/keyStatus.js';
 import type { ConsoleRenderer } from './ConsoleRenderer.js';
 
@@ -27,17 +29,40 @@ export async function runAuth(renderer: ConsoleRenderer, args: string[]): Promis
     printAuthInstructions(renderer);
     return;
   }
+
+  const provider = args[0]!.toLowerCase();
+
+  // Local Ollama / vLLM endpoint configuration: `/auth local <base-url> [model]`
+  if (isLocalProvider(provider)) {
+    const baseUrl = (args[1] ?? 'http://localhost:11434/v1').trim();
+    const model = args[2]?.trim();
+    const store = new ConfigStore();
+    const cfg = store.load();
+    cfg.localEndpoint = {
+      ...(cfg.localEndpoint ?? {}),
+      baseUrl,
+      ...(model ? { model } : {}),
+    };
+    if (model) {
+      cfg.defaultProvider = 'local';
+      cfg.defaultModel = model;
+    }
+    store.save(cfg);
+    renderer.info(`${pc.green('✓')} Saved local endpoint: ${baseUrl}${model ? ` (model: ${model})` : ''}.`);
+    renderer.dim('Switch to a local model anytime with: /model local <model-name>');
+    return;
+  }
+
   if (args.length === 1) {
     renderer.error(`Missing key. Usage: ${pc.cyan('/auth <provider> <key>')}`);
     renderer.dim('Run /auth (no args) to see the provider list.');
     return;
   }
 
-  const provider = args[0]!.toLowerCase();
   const key = args.slice(1).join(' ').trim();
 
   if (!VALID_IDS.has(provider as ProviderId)) {
-    const validList = BYOK_PROVIDERS.map((p) => p.id).join(', ');
+    const validList = [...BYOK_PROVIDERS.map((p) => p.id), 'local'].join(', ');
     renderer.error(`Unknown provider: ${pc.bold(args[0]!)}. Valid: ${validList}`);
     return;
   }
@@ -47,6 +72,14 @@ export async function runAuth(renderer: ConsoleRenderer, args: string[]): Promis
   }
 
   await saveByokKey(provider, key);
+  try {
+    const store = new ConfigStore();
+    const cfg = store.load();
+    cfg.preferByok = true;
+    store.save(cfg);
+  } catch {
+    /* non-fatal */
+  }
 
   const meta = BYOK_PROVIDERS.find((p) => p.id === provider);
   const label = meta?.label ?? provider;
@@ -56,17 +89,19 @@ export async function runAuth(renderer: ConsoleRenderer, args: string[]): Promis
 }
 
 function printAuthInstructions(renderer: ConsoleRenderer): void {
-  renderer.info('Configure a per-provider API key (BYOK).');
+  renderer.info('Configure a per-provider API key (BYOK) or local Ollama/vLLM endpoint.');
   renderer.info('');
-  renderer.info(`Usage: ${pc.cyan('/auth <provider> <key>')}`);
+  renderer.info(`Usage: ${pc.cyan('/auth <provider> <key>')}  or  ${pc.cyan('/auth local <base-url> [model]')}`);
   renderer.info('');
   renderer.info('Providers:');
   for (const p of BYOK_PROVIDERS) {
     const hint = p.hint ? ` · ${pc.dim(p.hint)}` : '';
     renderer.info(`  ${pc.bold(p.id.padEnd(12))} ${p.signupUrl}${hint}`);
   }
+  renderer.info(`  ${pc.bold('local'.padEnd(12))} http://localhost:11434/v1 · ${pc.dim('Ollama / vLLM OpenAI-compatible server')}`);
   renderer.info('');
   renderer.dim('Example:  /auth anthropic sk-ant-…');
+  renderer.dim('Example:  /auth local http://localhost:11434/v1 qwen2.5-coder:32b');
   renderer.dim('Or set the env var instead (e.g. ANTHROPIC_API_KEY) — env vars override the saved key.');
   renderer.dim('For the BVRAI proxy, use /login instead (browser flow).');
 }

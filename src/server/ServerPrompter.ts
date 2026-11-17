@@ -72,6 +72,8 @@ export class ServerPrompter implements Prompter {
       options: ['accept', 'accept_always', 'decline', 'revise'],
     })) as Record<string, unknown>;
     const d = a['decision'];
+    // Closed by a stop (cancelAll) or by a host whose own turn is stopping: not a refusal.
+    if (a['cancelled'] === true || d === 'cancel') return { decision: 'cancel' };
     if (d === 'accept' || d === 'accept_always' || d === 'decline' || d === 'revise') {
       return { decision: d, guidance: typeof a['guidance'] === 'string' ? a['guidance'] : undefined };
     }

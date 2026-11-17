@@ -150,6 +150,13 @@ export function createBridgeEventEmitter(
             store.recordEdit({ file: path, added: 0, deleted: 0, isNew: summary === 'create' || summary === 'mkdir' });
             break;
           }
+          case 'model_rewritten':
+          case 'model_changed': {
+            const provider = String(data['provider'] ?? '');
+            const model = String(data['model'] ?? data['to'] ?? '');
+            if (provider && model) store.setModel(provider, model);
+            break;
+          }
           case 'completed': {
             closeAll('ok');
             store.setBusy(false);

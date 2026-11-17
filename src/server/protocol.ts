@@ -12,6 +12,7 @@
 //   turn.submit           { text, images?: [{ mediaType, data }] } → { turnId }   (the turn streams as notifications)
 //                         images: png/jpeg/gif/webp, bare base64, ≤ 5 MB each, ≤ 8 per turn; text is required
 //                         (a host sending a picture alone captions it); a bad entry is an invalid-params error
+//   turn.steer            { text } → { accepted }   (joins the running turn; false when none runs)
 //   turn.cancel           {} → { cancelled }
 //   respond               { requestId, ...answer } → {}   (answers request.* notifications)
 //   session.setMode       { mode } → { mode }

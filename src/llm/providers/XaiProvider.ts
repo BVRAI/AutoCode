@@ -1,4 +1,4 @@
-import type { CompletionRequest, CompletionResponse, LlmProvider, StreamEvent } from '../types.js';
+import { applyRewrittenModelHeader, type CompletionRequest, type CompletionResponse, type LlmProvider, type StreamEvent } from '../types.js';
 import { isProxyAuth, type AuthMode } from '../../auth/AuthResolver.js';
 import { buildBody, parseResponse, streamOpenAiCompat, type OpenAiChatResponse } from './openaiCompat.js';
 
@@ -79,7 +79,7 @@ export class XaiProvider implements LlmProvider {
     }
     const res = await this.post(req, undefined, {});
     const json = (await res.json()) as OpenAiChatResponse;
-    return parseResponse(json);
+    return applyRewrittenModelHeader(parseResponse(json), res);
   }
 
   async *completeStream(req: CompletionRequest): AsyncIterable<StreamEvent> {

@@ -5,10 +5,52 @@ import { OpenAIProvider } from './providers/OpenAIProvider.js';
 import { OpenRouterProvider } from './providers/OpenRouterProvider.js';
 import { GeminiProvider } from './providers/GeminiProvider.js';
 import { FakeProvider } from './providers/FakeProvider.js';
+import { ConduitLabProvider, type ConduitLabOptions } from './providers/ConduitLabProvider.js';
 import { AuthResolver } from '../auth/AuthResolver.js';
 import { beginAccountingCall } from './SubmissionAccounting.js';
+import { HOUSE_PROVIDER, houseError, houseRoute, withHouseIdentity } from './houseModels.js';
+import type { EffortLevel } from './types.js';
 
-export type ProviderName = 'anthropic' | 'openai' | 'google' | 'xai' | 'openrouter';
+export type ProviderName =
+  | 'anthropic'
+  | 'openai'
+  | 'google'
+  | 'xai'
+  | 'openrouter'
+  | 'local'
+  | 'ollama'
+  | 'vllm'
+  // The proxy's other labs (ConduitLabProvider): Automax's house models (HBV1, HBV1-FAST),
+  // Venice, Mistral, Cohere and Abliteration.
+  | 'automax'
+  | 'venice'
+  | 'mistral'
+  | 'cohere'
+  | 'abliteration';
+
+/** Effort as a lab's route takes it: low or high while thinking is on; null when it is off. */
+const thinkingEffort = (level: EffortLevel | null): string | undefined =>
+  level === null ? undefined : level === 'low' ? 'low' : 'high';
+
+/** Per-lab request details for the proxy's Chat Completions routes. */
+export const CONDUIT_LABS: Record<'automax' | 'venice' | 'mistral' | 'cohere' | 'abliteration', ConduitLabOptions> = {
+  // HBV1 and HBV1-FAST think unless told not to (billed as output), so every request says how
+  // much, carries the model's name, and reports errors in Automax's own words only.
+  automax: {
+    name: HOUSE_PROVIDER,
+    sendStreamOptions: true,
+    effort: (level) => (level === 'low' ? 'low' : 'high'),
+    system: withHouseIdentity,
+    error: houseError,
+    available: () => houseRoute() !== null,
+    unavailable: 'HBV1 is available when you are signed in to Automax.',
+  },
+  venice: { name: 'venice', sendStreamOptions: true, effort: thinkingEffort },
+  mistral: { name: 'mistral', directBase: 'https://api.mistral.ai/v1', sendStreamOptions: false },
+  // Cohere's route takes only none or high.
+  cohere: { name: 'cohere', sendStreamOptions: true, effort: (level) => (level === null ? undefined : 'high') },
+  abliteration: { name: 'abliteration', sendStreamOptions: true, effort: (level) => (level === null ? undefined : 'high') },
+};
 
 const MAX_RETRIES = 3;
 const BACKOFF_BASE_MS = 800;
@@ -62,6 +104,7 @@ class Watchdog {
 
 export class LlmRouter {
   private readonly cache = new Map<ProviderName, LlmProvider>();
+  private readonly authKeys = new Map<ProviderName, string>();
 
   constructor(private readonly auth = new AuthResolver()) {}
 
@@ -134,10 +177,15 @@ export class LlmRouter {
 
   private providerFor(name: ProviderName): LlmProvider {
     const cached = this.cache.get(name);
-    if (cached) return cached;
+    if (cached && !this.authKeys.has(name)) {
+      return cached;
+    }
     const resolved = this.auth.resolve(name);
+    const authKey = JSON.stringify(resolved);
+    if (cached && this.authKeys.get(name) === authKey) return cached;
     const created = construct(name, resolved);
     this.cache.set(name, created);
+    this.authKeys.set(name, authKey);
     return created;
   }
 }
@@ -153,11 +201,20 @@ function construct(name: ProviderName, auth: ReturnType<AuthResolver['resolve']>
     case 'xai':
       return new XaiProvider(auth);
     case 'openai':
+    case 'local':
+    case 'ollama':
+    case 'vllm':
       return new OpenAIProvider(auth);
     case 'openrouter':
       return new OpenRouterProvider(auth);
     case 'google':
       return new GeminiProvider(auth);
+    case 'automax':
+    case 'venice':
+    case 'mistral':
+    case 'cohere':
+    case 'abliteration':
+      return new ConduitLabProvider(auth, CONDUIT_LABS[name]);
     default:
       throw new Error(`provider not yet implemented: ${name}`);
   }
@@ -173,6 +230,13 @@ function construct(name: ProviderName, auth: ReturnType<AuthResolver['resolve']>
 export function isRetryableLlmError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const msg = err.message.toLowerCase();
+  if (
+    msg.includes('quota_exhausted_credit_zero') ||
+    msg.includes('weekly_feature_cap_exceeded') ||
+    /^[a-z]+ 402\b/.test(msg)
+  ) {
+    return false;
+  }
   if (
     msg.includes('overloaded') ||
     msg.includes('rate limit') ||

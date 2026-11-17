@@ -15,14 +15,15 @@
 //   response.completed / response.incomplete        → message_stop
 //   response.failed / error                         → throws
 
-import type {
-  CompletionRequest,
-  CompletionResponse,
-  ContentBlock,
-  Message,
-  StreamEvent,
-  ThinkingBlock,
-  ToolUseBlock,
+import {
+  applyRewrittenModelHeader,
+  type CompletionRequest,
+  type CompletionResponse,
+  type ContentBlock,
+  type Message,
+  type StreamEvent,
+  type ThinkingBlock,
+  type ToolUseBlock,
 } from '../types.js';
 import { parseSseStream } from '../sse.js';
 import { clampEffort, effortLevelOf, isOpenAiReasoningModel } from './openaiCompat.js';
@@ -261,7 +262,13 @@ export async function* streamResponses(res: Response, model: string): AsyncItera
       case 'response.incomplete': {
         const response = data.response ?? { model, output: [] };
         finished = true;
-        yield { type: 'message_stop', response: parseResponsesOutput({ ...response, model: response.model || model }) };
+        yield {
+          type: 'message_stop',
+          response: applyRewrittenModelHeader(
+            parseResponsesOutput({ ...response, model: response.model || model }),
+            res,
+          ),
+        };
         break;
       }
       case 'response.failed':
@@ -276,8 +283,17 @@ export async function* streamResponses(res: Response, model: string): AsyncItera
   if (!finished) {
     yield {
       type: 'message_stop',
-      response: { model, stopReason: 'error', content: [], usage: { inputTokens: 0, outputTokens: 0 },
-        usageAvailable: false, accountingComplete: false },
+      response: applyRewrittenModelHeader(
+        {
+          model,
+          stopReason: 'error',
+          content: [],
+          usage: { inputTokens: 0, outputTokens: 0 },
+          usageAvailable: false,
+          accountingComplete: false,
+        },
+        res,
+      ),
     };
   }
 }

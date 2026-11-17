@@ -6,7 +6,7 @@ import type { ToolExecutionContext, SubagentType } from '../tools/types.js';
 import { ToolRegistry } from './ToolRegistry.js';
 import { buildSubagentSystemPrompt } from './SubagentPromptBuilder.js';
 import { defaultMaxOutputTokens } from '../util/contextWindow.js';
-import { thinkingFor } from '../llm/models.js';
+import { UNCENSORED_BLOCKED_TOOL, isUncensoredModel, resolveCodingModelForSession, thinkingFor, toolsForModel } from '../llm/models.js';
 import { blockingReason } from './HookRunner.js';
 import type { HookHub } from './HookHub.js';
 
@@ -90,18 +90,26 @@ export class SubagentRunner {
       // after 178 s of reads).
       const finalIteration = iter === maxIterations - 1;
       if (finalIteration) messages.push({ role: 'user', content: [{ type: 'text', text: finalIterationNotice(input.type) }] });
+      const resolvedCoding = resolveCodingModelForSession(input.parent.model.provider, input.parent.model.model);
+      if (resolvedCoding.provider !== input.parent.model.provider || resolvedCoding.model !== input.parent.model.model) {
+        input.parent.model.provider = resolvedCoding.provider;
+        input.parent.model.model = resolvedCoding.model;
+      }
       const response = await this.router.complete(
         input.parent.model.provider as ProviderName,
         {
           model: input.parent.model.model,
           system: systemPrompt,
           messages,
-          tools: finalIteration ? [] : registry.schemas(),
+          tools: finalIteration ? [] : toolsForModel(registry.schemas(), input.parent.model.provider, input.parent.model.model),
           maxTokens: defaultMaxOutputTokens(input.parent.model.model, input.parent.model.provider),
           temperature: input.parent.sampling?.temperature ?? 0,
           thinking: thinkingFor(input.parent.model.provider, input.parent.model.model, input.parent.effort),
         },
       );
+      if (response.rewrittenModel) {
+        input.parent.model.model = response.rewrittenModel;
+      }
 
       totalUsage.inputTokens += response.usage.inputTokens;
       totalUsage.outputTokens += response.usage.outputTokens;
@@ -137,7 +145,10 @@ export class SubagentRunner {
           // No subagentFactory passed in — defense-in-depth against recursion.
         };
         const t0 = Date.now();
-        const result = await registry.execute(tu.name, tu.input, subCtx);
+        // Web search is never run for an abliterated or uncensored model (AgentLoop.toolsForModel).
+        const result = tu.name === UNCENSORED_BLOCKED_TOOL && isUncensoredModel(input.parent.model.provider, input.parent.model.model)
+          ? { content: 'Web search is not available on abliterated models.', summary: 'not available on this model', isError: true as const }
+          : await registry.execute(tu.name, tu.input, subCtx);
         const dt = Date.now() - t0;
         this.store.appendToolLog({
           tool: `[subagent:${input.type}] ${tu.name}`,

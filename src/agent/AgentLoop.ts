@@ -3,13 +3,14 @@ import type { TranscriptStore, CumulativeUsage } from '../session/TranscriptStor
 import type { SessionContext, AgentMode } from '../session/SessionContext.js';
 import type { CheckpointStore } from '../session/CheckpointStore.js';
 import type { ToolExecutionContext } from '../tools/types.js';
-import type { ContentBlock, ImageBlock, Message, StreamEvent } from '../llm/types.js';
+import type { CompletionResponse, ContentBlock, ImageBlock, Message, StreamEvent } from '../llm/types.js';
 import { LlmRouter, isRetryableLlmError, type ProviderName } from '../llm/Router.js';
 
 // Connection-level retries of one model request within a turn (beyond the
 // router's own pre-first-event retries).
 const MAX_STREAM_RETRIES = 3;
-import { summarizerModelFor, thinkingFor } from '../llm/models.js';
+import { UNCENSORED_BLOCKED_TOOL, isUncensoredModel, resolveCodingModelForSession, summarizerModelFor, thinkingFor, toolsForModel } from '../llm/models.js';
+import { handleQuotaOrCapError, parseQuotaOrCapError } from '../llm/quotaError.js';
 import { ToolRegistry } from './ToolRegistry.js';
 import { buildSystemPromptParts } from './PromptBuilder.js';
 import { currentTodos, markInProgressInterrupted } from '../tools/todoWrite.js';
@@ -68,6 +69,9 @@ const MUTATING_TOOLS = new Set([
 // be verified. (run_shell is excluded: too ambiguous, and verification itself
 // runs shell commands.)
 const FILE_MUTATING_TOOLS = new Set(['edit_file', 'write_file', 'create_directory', 'delete_path']);
+
+// How a message the user sent mid-turn reaches the model (the same words as Automax's chat).
+export const STEER_PREFIX = 'The user sent this while you were working — adjust your next steps accordingly:';
 
 // How a tool call should be handled given the current mode:
 //  - block:   refuse (planning mode — read-only).
@@ -218,6 +222,46 @@ export class AgentLoop {
     // Abort the in-flight LLM request (if any) — the provider forwards this
     // signal to fetch, so generation stops now, not at the next iteration.
     this.inflightAbort?.abort();
+  }
+
+  // Messages the user sent while a turn was running (the host's turn.steer). They join the turn
+  // instead of stopping it, as Automax's chat does: each rides in right after the next batch of
+  // tool results, and one still waiting when the model would end the turn is answered in the same
+  // turn. A stopped turn keeps them for the host, which sends them as the next turn.
+  private readonly pendingSteers: string[] = [];
+
+  /** Queue a message for the running turn (turn.steer). */
+  steer(text: string): void {
+    const t = text.trim();
+    if (t) this.pendingSteers.push(t);
+  }
+
+  /** Steers not yet given to the model, taken out of the queue (a stopped turn hands them back). */
+  takePendingSteers(): string[] {
+    return this.pendingSteers.splice(0);
+  }
+
+  // The queued steers as the user message the model reads next; each is also recorded where the
+  // user's own messages are, so a reopened conversation shows it in its place.
+  private steerMessage(): Message | null {
+    if (this.pendingSteers.length === 0) return null;
+    const texts = this.pendingSteers.splice(0);
+    for (const t of texts) {
+      this.deps.store.appendTranscript({ role: 'user', text: t });
+      this.deps.emitter.emit('steer_applied', { text: t });
+    }
+    return {
+      role: 'user',
+      content: texts.map((t) => ({ type: 'text' as const, text: `${STEER_PREFIX}\n${t}` })),
+    };
+  }
+
+  // A tool call that did not run because the turn was stopped: its result says so (the API needs
+  // one for every call), and nothing tells the model the user declined it.
+  private pushNotRun(tu: Extract<ContentBlock, { type: 'tool_use' }>, toolResults: ContentBlock[]): void {
+    const content = 'Not run: the user stopped the turn.';
+    toolResults.push({ type: 'tool_result', toolUseId: tu.id, content, isError: true });
+    this.deps.emitter.emit('tool_result', { toolCallId: tu.id, name: tu.name, summary: 'not run (stopped)', content, isError: true });
   }
 
   clearConversation(): number {
@@ -410,6 +454,9 @@ export class AgentLoop {
 
   async submit(input: string | ContentBlock[], ctx: SessionContext): Promise<void> {
     this.cancelled = false;
+    // A steer belongs to the turn it was sent into. One a stopped turn never used is the host's
+    // to send again (it learns which were used from `steer_applied`), never this turn's.
+    this.pendingSteers.length = 0;
     const turnStartedAt = Date.now();
     this.deps.checkpoints?.beginTurn();
     // Rebuild the repo map if last turn's edits made it stale. Turn-boundary
@@ -795,6 +842,19 @@ export class AgentLoop {
         markInProgressInterrupted(ctx.sessionId);
         return { mutated };
       }
+      // On Free-tier Automax Cloud, default coding/tool-calling turns to the
+      // server-selected coding model from GET /v1/catalog when the session's
+      // model is not one of the allowed Free coding models.
+      const resolvedCoding = resolveCodingModelForSession(ctx.model.provider, ctx.model.model);
+      if (resolvedCoding.provider !== ctx.model.provider || resolvedCoding.model !== ctx.model.model) {
+        ctx.model.provider = resolvedCoding.provider;
+        ctx.model.model = resolvedCoding.model;
+        this.deps.emitter.emit('model_changed', {
+          provider: resolvedCoding.provider,
+          model: resolvedCoding.model,
+          source: 'free_tier_default',
+        });
+      }
       // Two-tier context management. Tier 1 (cheap, at 60% of window): clear
       // old tool outputs — stale reads are re-fetchable, decisions are what
       // matter. Tier 2 (expensive, at 80%): full LLM summarization — rarely
@@ -838,7 +898,7 @@ export class AgentLoop {
       trace(`iter ${iter}: request start (messages=${this.conversation.length}, lastInput=${this.lastInputTokens})`);
 
       this.deps.renderer.spinner.start('thinking');
-      let response: { content: ContentBlock[]; stopReason: string; usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number } } | null = null;
+      let response: CompletionResponse | null = null;
       let firstTextSeen = false;
       let firstEventSeen = false;
       const abort = new AbortController();
@@ -852,7 +912,7 @@ export class AgentLoop {
             system,
             systemVolatile,
             messages: this.conversation,
-            tools: this.deps.registry.schemas(),
+            tools: toolsForModel(this.deps.registry.schemas(), ctx.model.provider, ctx.model.model),
             // Providers default to 8192 output tokens — too small for large
             // single-file writes. Deterministic sampling unless configured.
             maxTokens: defaultMaxOutputTokens(ctx.model.model, ctx.model.provider),
@@ -931,6 +991,38 @@ export class AgentLoop {
           iter -= 1;
           continue;
         }
+        if (parseQuotaOrCapError(e)) {
+          this.deps.renderer.spinner.stop();
+          const handled = await handleQuotaOrCapError(e, {
+            onNotice: (msg) => {
+              for (const line of msg.split('\n')) {
+                this.deps.renderer.warn(line);
+              }
+            },
+            choose: this.deps.choose
+              ? async (title, options) => {
+                  const picked = await this.deps.choose!(title, [...options], false);
+                  return picked.length > 0 ? picked[0]! : null;
+                }
+              : undefined,
+            onSwitchToByokOrLocal: () => {
+              this.deps.renderer.status(
+                '  Use `/keys` (or `/auth <provider> <api-key>`) for BYOK, or `/model local <model>` for local Ollama/vLLM.',
+              );
+            },
+          });
+          if (handled) {
+            this.deps.emitter.emit('quota_exceeded', {
+              code: handled.parsed.code,
+              status: handled.parsed.status,
+              periodEndIso: handled.periodEndIso,
+              message: handled.formatted,
+            });
+            if (e && typeof e === 'object') {
+              (e as { quotaHandled?: boolean }).quotaHandled = true;
+            }
+          }
+        }
         throw e;
       } finally {
         this.inflightAbort = null;
@@ -942,6 +1034,22 @@ export class AgentLoop {
       if (!response) {
         this.deps.renderer.error('stream ended without a message_stop event');
         return { mutated };
+      }
+
+      if (response.rewrittenModel) {
+        const previousModel = ctx.model.model;
+        ctx.model.model = response.rewrittenModel;
+        this.deps.renderer.dim(
+          previousModel !== response.rewrittenModel
+            ? `  (Automax proxy rewrote model: ${previousModel} → ${response.rewrittenModel})`
+            : `  (Automax proxy active model: ${response.rewrittenModel})`,
+        );
+        this.deps.emitter.emit('model_rewritten', {
+          provider: ctx.model.provider,
+          from: previousModel,
+          to: response.rewrittenModel,
+          model: response.rewrittenModel,
+        });
       }
 
       totals.in += response.usage.inputTokens;
@@ -975,6 +1083,12 @@ export class AgentLoop {
 
       const toolUses = response.content.filter((b) => b.type === 'tool_use');
       if (toolUses.length === 0 || response.stopReason === 'end_turn') {
+        // A message the user sent while the model was finishing is answered in this turn.
+        const steer = this.cancelled ? null : this.steerMessage();
+        if (steer) {
+          this.conversation.push(steer);
+          continue;
+        }
         this.deps.store.touch(null);
         return { mutated };
       }
@@ -1040,6 +1154,12 @@ export class AgentLoop {
 
       for (const tu of parallelTasks ? [] : toolUses) {
         if (tu.type !== 'tool_use') continue;
+        // The turn was stopped part-way through this batch: the rest do not run (each still gets
+        // its result, which the API requires), and nothing more is asked.
+        if (this.cancelled) {
+          this.pushNotRun(tu, toolResults);
+          continue;
+        }
         const sig = `${tu.name}:${stableStringify(tu.input)}`;
         recentToolSigs.push(sig);
         if (recentToolSigs.length > LOOP_DETECT_WINDOW) recentToolSigs.shift();
@@ -1052,6 +1172,17 @@ export class AgentLoop {
         this.deps.emitter.emit('tool_call', { name: tu.name, args: tu.input, toolCallId: tu.id });
         emitFileEditProposed(this.deps.emitter, tu.name, tu.input);
 
+        // A model can call a tool it was not offered, so the web-search rule for abliterated and
+        // uncensored models (toolsForModel) is repeated here.
+        if (tu.name === UNCENSORED_BLOCKED_TOOL && isUncensoredModel(ctx.model.provider, ctx.model.model)) {
+          const content =
+            'Web search is not available on abliterated models. Answer from what you already have, ' +
+            'or tell the user to switch to another model for a web search.';
+          toolResults.push({ type: 'tool_result', toolUseId: tu.id, content, isError: true });
+          this.deps.emitter.emit('tool_result', { name: tu.name, toolCallId: tu.id, summary: 'not available on this model', content, isError: true });
+          consecutiveFailures.set(tu.name, (consecutiveFailures.get(tu.name) ?? 0) + 1);
+          continue;
+        }
         // Permission rules first (Phase 5.4): deny refuses outright, allow
         // skips the approval a mode would ask for, ask forces one.
         const perm = decidePermission(this.deps.permissions ?? {}, tu.name, tu.input);
@@ -1112,6 +1243,12 @@ export class AgentLoop {
             });
           }
           if (verdict.decision === 'accept_always') this.alwaysApproved.add(scope.key);
+          // Stopped while the question was open: the call did not run, and nobody declined it.
+          if (verdict.decision === 'cancel' || this.cancelled) {
+            if (!this.cancelled) this.cancel();
+            this.pushNotRun(tu, toolResults);
+            continue;
+          }
           if (verdict.decision !== 'accept' && verdict.decision !== 'accept_always') {
             const content =
               verdict.decision === 'revise'
@@ -1338,6 +1475,9 @@ export class AgentLoop {
           content: [{ type: 'text', text: advisories.join('\n\n') }],
         });
       }
+      // What the user sent while these tools ran rides in right after their results.
+      const steer = this.cancelled ? null : this.steerMessage();
+      if (steer) this.conversation.push(steer);
     }
 
     this.deps.renderer.warn(`(stopped after ${maxIterations} iterations)`);

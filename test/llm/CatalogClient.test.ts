@@ -143,7 +143,9 @@ describe('fetchProxyCatalog', () => {
       return new Response(JSON.stringify(wellFormedCatalog), { status: 200 });
     }) as typeof globalThis.fetch;
     await fetchProxyCatalog({ baseUrl: 'https://x/', token: 't' });
-    expect(seen[0]).toBe('https://x/v1/catalog');
+    // The opt-in labs ride along as one comma list (conduitLabs.test.ts covers the list itself).
+    expect(seen[0]!.split('?')[0]).toBe('https://x/v1/catalog');
+    expect(seen[0]).toContain('?include=mistral');
   });
 
   it('sends Authorization: Bearer <token>', async () => {

@@ -187,6 +187,9 @@ export class LiveAgent implements AgentHandler {
       messages: [{ role: 'user', content: user }],
       tools: [],
     });
+    if (resp.rewrittenModel) {
+      ctx.model.model = resp.rewrittenModel;
+    }
     return resp.content
       .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
       .map((b) => b.text)
@@ -214,12 +217,19 @@ export class LiveAgent implements AgentHandler {
       await this.loop.submit(input, ctx);
     } catch (e) {
       markAccountingIncomplete();
-      this.renderer.error(e instanceof Error ? e.message : String(e));
+      if (!(e && typeof e === 'object' && (e as { quotaHandled?: boolean }).quotaHandled)) {
+        this.renderer.error(e instanceof Error ? e.message : String(e));
+      }
     }
   }
 
   stop(): void {
     this.loop.cancel();
+  }
+
+  /** A message for the running turn: it joins the turn instead of stopping it (AgentLoop.steer). */
+  steer(text: string): void {
+    this.loop.steer(text);
   }
 
   clearConversation(): number {

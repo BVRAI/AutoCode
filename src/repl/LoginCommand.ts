@@ -51,6 +51,7 @@ interface UsageMe {
   subscriptionCreditCents?: number;
   topUpCreditCents?: number;
   totalCreditCents?: number;
+  periodEndIso?: string;
   currentPeriodEnd?: string;
 }
 
@@ -150,7 +151,8 @@ export async function runLogin(
   const tier = u.tier ?? 'unknown';
   const sub = formatCents(u.subscriptionCreditCents ?? 0);
   const top = formatCents(u.topUpCreditCents ?? 0);
-  const period = u.currentPeriodEnd ? formatPeriodEnd(u.currentPeriodEnd) : '(no period end)';
+  const periodIso = u.periodEndIso ?? u.currentPeriodEnd;
+  const period = periodIso ? formatPeriodEnd(periodIso) : '(no period end)';
   renderer.info(`  Tier:                 ${tier}`);
   renderer.info(`  Subscription credits: ${sub}`);
   renderer.info(`  Top-up credits:       ${top}`);
@@ -287,7 +289,8 @@ async function runDeviceFlow(
         renderer.info(`  Tier:                 ${usage.tier ?? 'unknown'}`);
         renderer.info(`  Subscription credits: ${formatCents(usage.subscriptionCreditCents ?? 0)}`);
         renderer.info(`  Top-up credits:       ${formatCents(usage.topUpCreditCents ?? 0)}`);
-        renderer.info(`  Period ends:          ${usage.currentPeriodEnd ? formatPeriodEnd(usage.currentPeriodEnd) : '(no period end)'}`);
+        const periodIso = usage.periodEndIso ?? usage.currentPeriodEnd;
+        renderer.info(`  Period ends:          ${periodIso ? formatPeriodEnd(periodIso) : '(no period end)'}`);
       } else {
         renderer.dim('  (Balance unavailable right now — login itself succeeded.)');
       }

@@ -125,6 +125,16 @@ export interface AutocodeConfig {
   // see this key. Stored plaintext in Phase A; Phase C will migrate to OS
   // keyring.
   amxKey?: string;
+  // Local OpenAI-compatible endpoint (Ollama / vLLM) configured via `/auth local <url>`
+  // or `~/.autocode/config.json`. Unlocked regardless of Free-tier cloud status.
+  localEndpoint?: {
+    baseUrl?: string;
+    model?: string;
+    apiKey?: string;
+  };
+  // Set when the user explicitly opts to use their own BYOK key instead of the
+  // Automax Cloud proxy (e.g. after a Free-tier quota cap or via `/auth` / `/keys`).
+  preferByok?: boolean;
 }
 
 export interface HookSpec {

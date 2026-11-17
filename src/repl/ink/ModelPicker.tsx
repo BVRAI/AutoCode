@@ -16,7 +16,18 @@
 import React, { useState, useMemo } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { useTheme } from './theme.js';
-import { getKnownModels, modelBadges, modelCatalogDetail, type ModelInfo } from '../../llm/models.js';
+import { isLocalProvider, resolveLocalBaseUrl } from '../../auth/AuthResolver.js';
+import {
+  DEFAULT_FREE_CODING_MODEL,
+  FREE_TIER_PICKER_LABEL,
+  findModel,
+  getDefaultCodingModel,
+  getKnownModels,
+  isCloudModelPickerLocked,
+  modelBadges,
+  modelCatalogDetail,
+  type ModelInfo,
+} from '../../llm/models.js';
 
 const WINDOW = 14;
 
@@ -61,18 +72,76 @@ export function ModelPicker({
   onBack,
 }: ModelPickerProps): React.JSX.Element {
   const t = useTheme();
-  const models = useMemo<ModelInfo[]>(
-    () => getKnownModels().filter((m) => m.provider.toLowerCase() === provider.toLowerCase()),
-    [provider],
+  const isLocal = isLocalProvider(provider);
+  const cloudLocked = !isLocal && isCloudModelPickerLocked(provider);
+  const freeDefault = getDefaultCodingModel() ?? DEFAULT_FREE_CODING_MODEL;
+
+  const models = useMemo<ModelInfo[]>(() => {
+    if (cloudLocked) {
+      const existing = findModel(freeDefault.provider, freeDefault.id);
+      return [
+        {
+          provider: freeDefault.provider,
+          model: freeDefault.id,
+          label: FREE_TIER_PICKER_LABEL,
+          notes: `${freeDefault.provider}/${freeDefault.id} · locked on Free tier (BYOK & local unlocked)`,
+          inputPerM: existing?.inputPerM ?? 0,
+          outputPerM: existing?.outputPerM ?? 0,
+          priceUnknown: !existing,
+          contextWindow: existing?.contextWindow,
+          supportsThinking: existing?.supportsThinking,
+          vision: existing?.vision,
+        },
+      ];
+    }
+    if (isLocal) {
+      const base = resolveLocalBaseUrl(provider);
+      const presets = ['qwen2.5-coder:32b', 'llama3.3:70b', 'deepseek-coder-v2:latest'];
+      if (isLocalProvider(currentProvider) && currentModel && !presets.includes(currentModel)) {
+        presets.unshift(currentModel);
+      }
+      return presets.map((id) => ({
+        provider: 'local',
+        model: id,
+        label: id,
+        notes: `local endpoint (${base})`,
+        inputPerM: 0,
+        outputPerM: 0,
+        priceUnknown: true,
+      }));
+    }
+    return getKnownModels().filter((m) => m.provider.toLowerCase() === provider.toLowerCase());
+  }, [provider, cloudLocked, isLocal, freeDefault.provider, freeDefault.id, currentProvider, currentModel]);
+  const detail = useMemo(
+    () =>
+      cloudLocked
+        ? `${FREE_TIER_PICKER_LABEL} · locked to ${freeDefault.provider}/${freeDefault.id} · use /keys for BYOK or /model local <model>`
+        : isLocal
+          ? `Local OpenAI-compatible endpoint (${resolveLocalBaseUrl(provider)}) · type any model name and press Enter`
+          : modelCatalogDetail(),
+    [cloudLocked, isLocal, provider, freeDefault.provider, freeDefault.id],
   );
-  const detail = useMemo(() => modelCatalogDetail(), []);
 
   const [query, setQuery] = useState('');
   const visibleModels = useMemo<ModelInfo[]>(() => {
-    const q = query.trim().toLowerCase();
+    if (cloudLocked) return models;
+    const q = query.trim();
     if (q.length === 0) return models;
-    return models.filter((m) => `${m.model} ${m.label}`.toLowerCase().includes(q));
-  }, [models, query]);
+    const lower = q.toLowerCase();
+    const filtered = models.filter((m) => `${m.model} ${m.label}`.toLowerCase().includes(lower));
+    if (isLocal && !filtered.some((m) => m.model.toLowerCase() === lower)) {
+      filtered.unshift({
+        provider: 'local',
+        model: q,
+        label: q,
+        notes: `custom local model (${resolveLocalBaseUrl(provider)})`,
+        inputPerM: 0,
+        outputPerM: 0,
+        priceUnknown: true,
+      });
+    }
+    return filtered;
+  }, [models, query, cloudLocked, isLocal, provider]);
 
   // "grok-4.6" is not the "grok-4" row: a row matches the active model when
   // the ids are equal or the active id continues past the row's id at a
@@ -94,7 +163,7 @@ export function ModelPicker({
 
   useInput((input, key) => {
     if (key.escape) {
-      if (query.length > 0) {
+      if (query.length > 0 && !cloudLocked) {
         setQuery('');
         setSelectedIdx(0);
       } else {
@@ -112,6 +181,7 @@ export function ModelPicker({
       if (m) onPick(m, { asDefault: true });
       return;
     }
+    if (cloudLocked) return;
     if (key.upArrow) {
       setSelectedIdx((i) => (i - 1 + count) % count);
       return;
@@ -159,14 +229,18 @@ export function ModelPicker({
     >
       <Box>
         <Box flexShrink={0}>
-          <Text color={t.teal} bold>{provider.toUpperCase()} models</Text>
+          <Text color={t.teal} bold>
+            {cloudLocked ? FREE_TIER_PICKER_LABEL : `${provider.toUpperCase()} models`}
+          </Text>
         </Box>
         <Text color={t.inkFaint} wrap="truncate-end">
-          {`  ${countText} · type to filter · ↑↓ pick · enter use now · tab set as default · esc back`}
+          {cloudLocked
+            ? '  locked on Free tier · enter confirm · esc back'
+            : `  ${countText} · type to filter · ↑↓ pick · enter use now · tab set as default · esc back`}
         </Text>
       </Box>
       <Text color={t.inkFaint} wrap="truncate-end">
-        {query.length > 0 ? `${detail} · filter: ${query}` : detail}
+        {query.length > 0 && !cloudLocked ? `${detail} · filter: ${query}` : detail}
       </Text>
       {visibleModels.length === 0 ? (
         <Box marginTop={1}>

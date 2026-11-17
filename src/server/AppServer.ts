@@ -15,10 +15,23 @@ import { TranscriptStore } from '../session/TranscriptStore.js';
 import { CheckpointStore } from '../session/CheckpointStore.js';
 import { loadSessionMeta } from '../session/SessionResume.js';
 import { ConfigStore } from '../auth/ConfigStore.js';
+import { activeProxyToken, isLocalProvider, resolveProxyBaseUrl } from '../auth/AuthResolver.js';
 import { initialize as initSecretStore } from '../auth/SecretStore.js';
 import { dataDir, sessionsDir } from '../util/paths.js';
 import { indexEnabled, startIndex, indexStatus } from '../index/IndexManager.js';
-import { defaultModelFor, parseEffortSetting, EFFORT_SETTINGS, type EffortSetting } from '../llm/models.js';
+import { loadCatalogForStartup, refreshCatalogInBackground } from '../llm/CatalogClient.js';
+import {
+  FREE_TIER_PICKER_LABEL,
+  defaultModelFor,
+  isAllowedFreeCodingModel,
+  isCloudModelPickerLocked,
+  parseEffortSetting,
+  resolveCodingModelForSession,
+  setProxyCatalog,
+  EFFORT_SETTINGS,
+  type EffortSetting,
+} from '../llm/models.js';
+import { setProxyRates } from '../util/pricing.js';
 import { buildAgentInput } from '../util/attachments.js';
 import { MemoryStore } from '../agent/Memory.js';
 import { isTrusted, markTrusted, trustPrompt, trustSensitiveContent } from '../agent/Trust.js';
@@ -52,6 +65,7 @@ const API_KEY_ENV: Record<string, string> = {
   google: 'GOOGLE_API_KEY',
   xai: 'XAI_API_KEY',
   openrouter: 'OPENROUTER_API_KEY',
+  mistral: 'MISTRAL_API_KEY',
   brave: 'BRAVE_API_KEY',
 };
 
@@ -163,6 +177,8 @@ export class AppServer {
             accountingVersion: 1,
             presentationVersion: 1,
             inspectionVersion: 1,
+            // turn.steer: a message joins the running turn instead of stopping it.
+            steerVersion: 1,
             streaming: true,
             reasoning: true,
             approvals: true,
@@ -194,6 +210,17 @@ export class AppServer {
         return this.command(String(p['name'] ?? ''), Array.isArray(p['args']) ? (p['args'] as unknown[]).map(String) : []);
       case 'turn.submit':
         return this.submit(p);
+      case 'turn.steer': {
+        // A message the user sent while a turn runs. It joins that turn (AgentLoop.steer) and is
+        // reported as `event.steer_applied` once the model has it. With no turn running it is
+        // refused, and the host sends it as a turn of its own.
+        const s = this.need();
+        const text = typeof p['text'] === 'string' ? p['text'].trim() : '';
+        if (!text) throw new RpcError(ERR_INVALID_PARAMS, 'turn.steer needs text');
+        if (!s.busy) return { accepted: false };
+        s.agent.steer(text);
+        return { accepted: true };
+      }
       case 'turn.cancel': {
         const s = this.need();
         const was = s.busy;
@@ -291,6 +318,31 @@ export class AppServer {
     const sink = new ServerSink((method, params) => this.notify(method, params), this.compactFileMetadata);
     renderer.setSink(sink);
     await initSecretStore(renderer);
+    const token = activeProxyToken();
+    if (token) {
+      const fetchOpts = { baseUrl: resolveProxyBaseUrl(), token };
+      const catRes = await loadCatalogForStartup(fetchOpts);
+      if (catRes.catalog) {
+        setProxyCatalog(catRes.catalog, {
+          source: catRes.source === 'cache' ? 'cache' : 'fresh',
+          ageMs: catRes.ageMs,
+        });
+        setProxyRates(catRes.catalog);
+        if (catRes.refreshInBackground) {
+          void refreshCatalogInBackground(fetchOpts, (fresh) => {
+            setProxyCatalog(fresh, { source: 'fresh', ageMs: 0 });
+            setProxyRates(fresh);
+            if (this.session && fresh.tier === 'free') {
+              this.session.ctx.model = resolveCodingModelForSession(
+                this.session.ctx.model.provider,
+                this.session.ctx.model.model,
+              );
+            }
+          });
+        }
+      }
+    }
+    ctx.model = resolveCodingModelForSession(ctx.model.provider, ctx.model.model);
     const store = new TranscriptStore(ctx);
     if (forkDir) {
       // The branch starts from the source's files: the full-fidelity conversation the
@@ -430,8 +482,22 @@ export class AppServer {
         return { output: `effort ${s.ctx.effort ?? 'auto'}`, effort: s.ctx.effort ?? 'auto' };
       }
       case 'model': {
-        if (args.length >= 2) s.ctx.model = { provider: args[0]!, model: args[1]! };
-        else if (args.length === 1) s.ctx.model = { ...s.ctx.model, model: args[0]! };
+        const nextProvider = args.length >= 2 ? args[0]! : s.ctx.model.provider;
+        const nextModel = args.length >= 2 ? args[1]! : args.length === 1 ? args[0]! : s.ctx.model.model;
+        if (
+          !isLocalProvider(nextProvider) &&
+          isCloudModelPickerLocked(nextProvider) &&
+          !isAllowedFreeCodingModel(nextProvider, nextModel)
+        ) {
+          s.ctx.model = resolveCodingModelForSession(nextProvider, nextModel);
+          return {
+            output: `locked to ${FREE_TIER_PICKER_LABEL} (${s.ctx.model.provider}/${s.ctx.model.model})`,
+            model: s.ctx.model,
+            locked: true,
+            label: FREE_TIER_PICKER_LABEL,
+          };
+        }
+        s.ctx.model = { provider: nextProvider, model: nextModel };
         return { output: `${s.ctx.model.provider}/${s.ctx.model.model}`, model: s.ctx.model };
       }
       case 'refresh': {

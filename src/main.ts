@@ -15,15 +15,31 @@ import { newSessionId, type SessionContext } from './session/SessionContext.js';
 import { TranscriptStore, type SessionState } from './session/TranscriptStore.js';
 import { CheckpointStore } from './session/CheckpointStore.js';
 import { findLatestSession, loadSessionMeta } from './session/SessionResume.js';
-import { AuthResolver, byokKeyFor } from './auth/AuthResolver.js';
+import {
+  AuthResolver,
+  activeProxyToken,
+  byokKeyFor,
+  isAuthenticatingViaAutomaxCloud,
+  resolveProxyBaseUrl,
+} from './auth/AuthResolver.js';
 import { ConfigStore } from './auth/ConfigStore.js';
 import { dataDir, projectRootDefault, sessionsDir } from './util/paths.js';
 import { indexEnabled, startIndex } from './index/IndexManager.js';
 import { createWorktree } from './agent/GitWorkflow.js';
 import { isTrusted, markTrusted, trustPrompt, trustSensitiveContent } from './agent/Trust.js';
 import { loadDotEnv } from './util/dotenv.js';
-import { loadCatalogForStartup, refreshCatalogInBackground } from './llm/CatalogClient.js';
-import { setProxyCatalog, parseEffortSetting, defaultModelFor, modelCatalogSource, type EffortSetting } from './llm/models.js';
+import { loadCatalogForStartup, refreshCatalogInBackground, type FullCatalog } from './llm/CatalogClient.js';
+import {
+  DEFAULT_FREE_CODING_MODEL,
+  defaultModelFor,
+  getDefaultCodingModel,
+  isFreeTierCatalog,
+  modelCatalogSource,
+  parseEffortSetting,
+  resolveCodingModelForSession,
+  setProxyCatalog,
+  type EffortSetting,
+} from './llm/models.js';
 import { discoverModels } from './llm/ProviderDiscovery.js';
 import type { AutocodeConfig } from './auth/ConfigStore.js';
 import { setProxyRates } from './util/pricing.js';
@@ -128,18 +144,44 @@ program
     // Soft-fail: any error keeps the bundled fallback in play so startup is
     // never blocked by a proxy hiccup.
     let catalogWarning: string | null = null;
+    let activeSessionCtx: SessionContext | null = null;
+    const applyLoadedCatalog = (
+      catalog: FullCatalog,
+      source: 'fresh' | 'cache',
+      ageMs?: number,
+    ): void => {
+      setProxyCatalog(catalog, { source, ageMs });
+      setProxyRates(catalog);
+      if (activeSessionCtx && catalog.tier === 'free') {
+        const resolved = resolveCodingModelForSession(
+          activeSessionCtx.model.provider,
+          activeSessionCtx.model.model,
+        );
+        if (
+          resolved.provider !== activeSessionCtx.model.provider ||
+          resolved.model !== activeSessionCtx.model.model
+        ) {
+          activeSessionCtx.model = resolved;
+        }
+      }
+    };
     const proxyToken = process.env.AUTOMAX_PROXY_TOKEN;
     if (proxyToken && proxyToken.length > 0) {
-      const baseUrl = process.env.AUTOMAX_PROXY_URL ?? 'https://automax-proxy.fly.dev';
+      const baseUrl = resolveProxyBaseUrl();
       const fetchOpts = { baseUrl, token: proxyToken };
       const result = await loadCatalogForStartup(fetchOpts);
       if (result.catalog) {
-        setProxyCatalog(result.catalog, { source: result.source === 'cache' ? 'cache' : 'fresh', ageMs: result.ageMs });
-        setProxyRates(result.catalog);
+        applyLoadedCatalog(
+          result.catalog,
+          result.source === 'cache' ? 'cache' : 'fresh',
+          result.ageMs,
+        );
         if (result.refreshInBackground) {
           // Cache was fresh-ish; refresh asynchronously so the next launch is
           // current. Errors are swallowed by refreshCatalogInBackground.
-          void refreshCatalogInBackground(fetchOpts);
+          void refreshCatalogInBackground(fetchOpts, (fresh) => {
+            applyLoadedCatalog(fresh, 'fresh', 0);
+          });
         }
       } else {
         catalogWarning =
@@ -186,25 +228,35 @@ program
     //   4. config — cfg.defaultProvider / defaultModel from prior /model
     //      switch or first-run wizard. Wizard writes these but the
     //      pre-2026-05-27 cli.ts ignored them; fixed here.
-    //   5. hardcoded — 'xai' / defaultModelFor() as final fallback.
+    //   5. Free-tier catalog default_coding_model when tier === "free" on Cloud
+    //   6. hardcoded — 'xai' / defaultModelFor() as final fallback.
     const startupCfg = new ConfigStore().load();
-    const provider = resumedMeta
+    const freeTierDefault =
+      isFreeTierCatalog() && isAuthenticatingViaAutomaxCloud(opts.provider ?? startupCfg.defaultProvider)
+        ? (getDefaultCodingModel() ?? DEFAULT_FREE_CODING_MODEL)
+        : null;
+    const initialProvider = resumedMeta
       ? resumedMeta.provider
       : (opts.provider
           ?? process.env.AUTOMAX_PROVIDER
+          ?? (freeTierDefault ? freeTierDefault.provider : undefined)
           ?? startupCfg.defaultProvider
           ?? 'xai');
     // For model: only honor the stored default when the resolved provider
     // matches the provider it was saved under. Otherwise (e.g. user passed
     // --provider openai but cfg.defaultModel is a Claude model), fall
     // through to defaultModelFor(provider).
-    const useStoredModel = provider === startupCfg.defaultProvider;
-    const model = resumedMeta
+    const useStoredModel = initialProvider === startupCfg.defaultProvider;
+    const initialModel = resumedMeta
       ? resumedMeta.model
       : (opts.model
           ?? process.env.AUTOMAX_MODEL
+          ?? (freeTierDefault && initialProvider === freeTierDefault.provider ? freeTierDefault.id : undefined)
           ?? (useStoredModel ? startupCfg.defaultModel : undefined)
-          ?? defaultModelFor(provider));
+          ?? defaultModelFor(initialProvider));
+    const resolvedCodingStartup = resolveCodingModelForSession(initialProvider, initialModel);
+    const provider = resolvedCodingStartup.provider;
+    const model = resolvedCodingStartup.model;
 
     // Headless runs auto-accept (no interactive approval is possible);
     // --mode <name> takes precedence over --plan-mode if both are given.
@@ -264,6 +316,7 @@ program
       effort: resolveEffortSetting(opts.effort, startupCfg, provider, model),
       sandbox: startupCfg.sandbox,
     };
+    activeSessionCtx = ctx;
 
     // Build the code index in the background so the navigation tools and the
     // index-backed repo map are ready by the first prompt (cached on disk per
@@ -326,6 +379,25 @@ program
     // get copied to the OS keyring and zeroed from the plaintext slot,
     // with a single dim line announcing the migration count.
     await initSecretStore(renderer);
+    if (!proxyToken) {
+      const storedAmxToken = activeProxyToken();
+      if (storedAmxToken) {
+        const fetchOpts = { baseUrl: resolveProxyBaseUrl(), token: storedAmxToken };
+        const result = await loadCatalogForStartup(fetchOpts);
+        if (result.catalog) {
+          applyLoadedCatalog(
+            result.catalog,
+            result.source === 'cache' ? 'cache' : 'fresh',
+            result.ageMs,
+          );
+          if (result.refreshInBackground) {
+            void refreshCatalogInBackground(fetchOpts, (fresh) => {
+              applyLoadedCatalog(fresh, 'fresh', 0);
+            });
+          }
+        }
+      }
+    }
 
     // First-run wizard. Fires when a fresh interactive launch has no creds
     // anywhere (env, config, or V6's AUTOMAX_PROXY_TOKEN) and no prior

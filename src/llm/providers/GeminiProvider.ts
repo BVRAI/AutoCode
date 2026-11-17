@@ -18,14 +18,15 @@
 // We yield only the high-level StreamEvent shape autocode's core expects;
 // any Gemini specifics that aren't needed (safety ratings, citation
 // metadata, etc.) are dropped.
-import type {
-  CompletionRequest,
-  CompletionResponse,
-  ContentBlock,
-  LlmProvider,
-  Message,
-  StreamEvent,
-  ToolSchema,
+import {
+  applyRewrittenModelHeader,
+  type CompletionRequest,
+  type CompletionResponse,
+  type ContentBlock,
+  type LlmProvider,
+  type Message,
+  type StreamEvent,
+  type ToolSchema,
 } from '../types.js';
 import { isProxyAuth, type AuthMode } from '../../auth/AuthResolver.js';
 import type { EffortLevel } from '../types.js';
@@ -52,7 +53,7 @@ export class GeminiProvider implements LlmProvider {
       throw new Error(`google ${res.status}: ${text.slice(0, 500)}`);
     }
     const json = (await res.json()) as GeminiResponse;
-    return fromGeminiResponse(json, req.model);
+    return applyRewrittenModelHeader(fromGeminiResponse(json, req.model), res);
   }
 
   async *completeStream(req: CompletionRequest): AsyncIterable<StreamEvent> {
@@ -344,15 +345,18 @@ export async function* streamGemini(res: Response, requestedModel: string): Asyn
   }
   yield {
     type: 'message_stop',
-    response: {
-      model: modelVersion ?? requestedModel,
-      stopReason: finish ? mapFinishReason(finish) : 'end_turn',
-      content: acc.blocks(),
-      usage: mapUsage(usage),
-      usageAvailable: hasBillingUsage(usage),
-      accountingComplete: !!finish,
-      accountingUsage: billingUsage(usage),
-    },
+    response: applyRewrittenModelHeader(
+      {
+        model: modelVersion ?? requestedModel,
+        stopReason: finish ? mapFinishReason(finish) : 'end_turn',
+        content: acc.blocks(),
+        usage: mapUsage(usage),
+        usageAvailable: hasBillingUsage(usage),
+        accountingComplete: !!finish,
+        accountingUsage: billingUsage(usage),
+      },
+      res,
+    ),
   };
 }
 

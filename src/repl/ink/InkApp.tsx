@@ -511,7 +511,13 @@ export function InkApp(props: InkAppProps): React.JSX.Element {
     overlay = (
       <ProviderPicker
         currentProvider={liveProvider}
-        onPick={(provider) => props.store.setOverlay({ kind: 'model-models', provider })}
+        onPick={(provider) => {
+          if (provider === '__byok__') {
+            props.store.setOverlay({ kind: 'byok' });
+          } else {
+            props.store.setOverlay({ kind: 'model-models', provider });
+          }
+        }}
         onCancel={() => props.store.setOverlay(null)}
       />
     );
